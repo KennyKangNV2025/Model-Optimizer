@@ -13,86 +13,77 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib.metadata as metadata
-import subprocess
-from dataclasses import asdict, dataclass
+import os
+from pathlib import Path
 
-import pytest
-import torch
-from _test_utils.examples.run_command import run_llm_ptq_command
+import yaml
+from _test_utils.examples.run_command import run_example_command
+
+_MODELS_YAML = (
+    Path(__file__).resolve().parents[2] / "_test_utils" / "examples" / "llm_ptq_models.yaml"
+)
 
 
-@dataclass
+def _dataset_path(default_value: str) -> str:
+    return os.environ.get("MODELOPT_DATASET_PATH", default_value)
+
+
+def _model_path(default_value: str) -> str:
+    return os.environ.get("MODELOPT_MODEL_PATH", default_value)
+
+
+def _export_path(default_value: str) -> str:
+    return os.environ.get("MODELOPT_EXPORT_PATH", default_value)
+
+
+def _load_models_config() -> dict:
+    with _MODELS_YAML.open() as f:
+        return yaml.safe_load(f)
+
+
 class PTQCommand:
-    quant: str
-    tasks: str = "quant"
-    calib: int = 16
-    sparsity: str | None = None
-    kv_cache_quant: str | None = None
-    trust_remote_code: bool = False
-    calib_dataset: str = "cnn_dailymail"
-    calib_batch_size: int | None = None
-    auto_quantize_bits: float | None = None
-    tp: int | None = None
-    pp: int | None = None
-    min_sm: int | None = None
-    max_sm: int | None = None
-    min_gpu: int | None = None
-    batch: int | None = None
+    def __init__(self, gpu_arch: str, model: str, recipe: str):
+        self.gpu_arch = gpu_arch
+        self.model = model
+        self.recipe = recipe
 
-    def run(self, model_path: str):
-        if self.min_sm and torch.cuda.get_device_capability() < (
-            self.min_sm // 10,
-            self.min_sm % 10,
-        ):
-            pytest.skip(reason=f"Requires sm{self.min_sm} or higher")
+        models_config = _load_models_config()
+        if model not in models_config:
+            raise KeyError(f"Model '{model}' not found in {_MODELS_YAML}")
+        ptq_cmd_args = models_config[model].get("ptq_cmd_args", {})
 
-        if self.max_sm and torch.cuda.get_device_capability() > (
-            self.max_sm // 10,
-            self.max_sm % 10,
-        ):
-            pytest.skip(reason=f"Requires sm{self.max_sm} or lower")
-
-        if self.min_gpu and torch.cuda.device_count() < self.min_gpu:
-            pytest.skip(reason=f"Requires at least {self.min_gpu} GPUs")
-
-        param_dict = asdict(self)
-        param_dict.pop("min_sm", None)
-        param_dict.pop("max_sm", None)
-        param_dict.pop("min_gpu", None)
-
-        quant = param_dict.pop("quant")
-        run_llm_ptq_command(model=model_path, quant=quant, **param_dict)
-
-    def param_str(self):
-        param_dict = asdict(self)
-        param_dict.pop("trust_remote_code", False)
-        return "_".join(str(value) for value in param_dict.values() if value is not None).replace(
-            ",", "_"
-        )
-
-
-class WithRequirements:
-    requirements = []
-
-    @pytest.fixture(scope="class", autouse=True)
-    def install(self):
-        save_deps = []
-        for mod, ver in self.requirements:
-            try:
-                save_ver = metadata.version(mod)
-            except metadata.PackageNotFoundError:
-                save_ver = None
-
-            save_deps.append((mod, save_ver))
-
-            spec = f"{mod}=={ver}" if ver else mod
-            subprocess.run(["pip", "install", spec], check=True)
-
-        yield
-
-        for mod, ver in save_deps:
-            if ver:
-                subprocess.run(["pip", "install", f"{mod}=={ver}"], check=True)
+        dataset_path = _dataset_path("/local/cnn_dailymail")
+        model_path = _model_path(f"/local/${model}")
+        export_path = _export_path(f"/local/{model}-{recipe}")
+        cmd = [
+            "python",
+            "hf_ptq.py",
+            "--dataset",
+            f"{dataset_path}",
+            "--model",
+            f"{model_path}",
+            "--recipe",
+            f"general/ptq/{recipe}",
+        ]
+        for key, value in ptq_cmd_args.items():
+            if isinstance(value, bool):
+                if value:
+                    cmd.append(f"--{key}")
             else:
-                subprocess.run(["pip", "uninstall", "--yes", mod], check=True)
+                cmd.extend([f"--{key}", str(value)])
+        cmd.extend(
+            [
+                "--export_path",
+                f"{export_path}",
+                "--trust_remote_code",
+            ]
+        )
+        self.ptq_cmd = cmd
+
+    def run(self):
+        ptq_cmd = " ".join(str(x) for x in self.ptq_cmd)
+        print(f"ptq_cmd: {ptq_cmd}")
+        run_example_command(self.ptq_cmd, "llm_ptq")
+
+    def testcase_ids(self):
+        return f"{self.gpu_arch}_{self.model}_{self.recipe}".replace(",", "_")
